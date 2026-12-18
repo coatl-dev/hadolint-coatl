@@ -43,6 +43,18 @@ jobs:
         with:
           platforms: arm64
 
+      - name: Cache cibuildwheel
+        if: github.event_name == 'pull_request'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/cibuildwheel
+            ~/Library/Caches/cibuildwheel
+            ~/AppData/Local/pypa/cibuildwheel/Cache
+          key: cibw-${{ runner.os }}-${{ hashFiles('pyproject.toml', 'setup.cfg', 'setup.py') }}
+          restore-keys: |
+            cibw-${{ runner.os }}-
+
       - name: Build wheels
         if: github.event_name == 'pull_request'
         uses: pypa/cibuildwheel@v4.4.0
