@@ -28,7 +28,7 @@ Sample `.pre-commit-config.yaml`:
 
 ```yaml
   - repo: https://github.com/coatl-dev/hadolint-coatl
-    rev: 2.18.0
+    rev: 2.19.0
     hooks:
       - id: hadolint
 ```
