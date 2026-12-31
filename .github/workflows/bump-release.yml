@@ -1,0 +1,142 @@
+name: bump-release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bump-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.COATL_BOT_GH_TOKEN }}
+          persist-credentials: true
+
+      - name: Get latest Hadolint version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.COATL_BOT_GH_TOKEN }}
+        run: |
+          set -euo pipefail
+          upstream_tag="$(gh release view --repo hadolint/hadolint --json tagName --jq .tagName)"
+          if [[ ! "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Unexpected Hadolint release tag: $upstream_tag"
+            exit 1
+          fi
+          echo "tag=$upstream_tag" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          gh release download "$upstream_tag" \
+            --repo hadolint/hadolint \
+            --pattern checksums.sha256 \
+            --dir "$RUNNER_TEMP"
+
+      - name: Update version and checksums
+        id: update
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UPSTREAM_TAG: ${{ steps.version.outputs.tag }}
+          CHECKSUMS_FILE: ${{ runner.temp }}/checksums.sha256
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          checksum_lines = Path(os.environ["CHECKSUMS_FILE"]).read_text().splitlines()
+          checksums = {}
+          for line in checksum_lines:
+              match = re.fullmatch(r"([0-9a-f]{64})\s+\*?(.+)", line)
+              if match:
+                  checksums[match.group(2)] = match.group(1)
+
+          assets = (
+              "hadolint-linux-arm64",
+              "hadolint-linux-x86_64",
+              "hadolint-macos-arm64",
+              "hadolint-windows-x86_64.exe",
+          )
+          missing = [asset for asset in assets if asset not in checksums]
+          if missing:
+              raise SystemExit(f"Missing checksums for upstream assets: {', '.join(missing)}")
+
+          version = os.environ["VERSION"]
+          upstream_tag = os.environ["UPSTREAM_TAG"]
+
+          readme_path = Path("README.md")
+          readme = readme_path.read_text()
+          readme, readme_count = re.subn(
+              r"(?m)^(\s+rev:\s*)\d+\.\d+\.\d+(\s*)$",
+              rf"\g<1>{version}\g<2>",
+              readme,
+          )
+          if readme_count != 1:
+              raise SystemExit(f"Expected one pre-commit version in README.md, found {readme_count}")
+
+          config_path = Path("setup.cfg")
+          config = config_path.read_text()
+          config, version_count = re.subn(
+              r"(?m)^(version\s*=\s*)\d+\.\d+\.\d+\s*$",
+              rf"\g<1>{version}",
+              config,
+          )
+          if version_count != 1:
+              raise SystemExit(f"Expected one package version in setup.cfg, found {version_count}")
+
+          config, url_count = re.subn(
+              r"(https://github\.com/hadolint/hadolint/releases/download/)v[^/\s]+/",
+              rf"\g<1>{upstream_tag}/",
+              config,
+          )
+          if url_count != len(assets):
+              raise SystemExit(f"Expected {len(assets)} Hadolint download URLs, found {url_count}")
+
+          for asset in assets:
+              pattern = (
+                  rf"(?m)(^\s*url\s*=\s*https://github\.com/hadolint/hadolint/releases/download/"
+                  rf"{re.escape(upstream_tag)}/{re.escape(asset)}\r?\n\s*sha256\s*=\s*)[0-9a-f]{{64}}"
+              )
+              config, count = re.subn(pattern, rf"\g<1>{checksums[asset]}", config)
+              if count != 1:
+                  raise SystemExit(f"Expected one URL and checksum entry for {asset}, found {count}")
+
+          readme_path.write_text(readme)
+          config_path.write_text(config)
+          PY
+          if git diff --quiet -- README.md setup.cfg; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import coatl-bot GPG key
+        if: steps.update.outputs.changed == 'true'
+        uses: coatl-dev/actions/gpg-import@b3c36c73dc16c5ef69450c65c576ec21732ccc78 # v7.1.7
+        with:
+          passphrase: ${{ secrets.COATL_BOT_GPG_PASSPHRASE }}
+          private-key: ${{ secrets.COATL_BOT_GPG_PRIVATE_KEY }}
+
+      - name: Commit, sign tag, and push
+        if: steps.update.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git add README.md setup.cfg
+          git commit -m "chore(release): prepare for $VERSION"
+          git tag -s "$VERSION" -m "$VERSION"
+          git push origin HEAD "$VERSION"
+
+      - name: Create GitHub release
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.COATL_BOT_GH_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --generate-notes
